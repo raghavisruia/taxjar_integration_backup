@@ -435,11 +435,21 @@ def get_state_code(address, location):
 
 
 def get_line_item_dict(item, docstatus):
+	# Prefer the value already on the line item (populated by fetch_from on Sales Invoice Item).
+	# Fall back to the Item master for doctypes whose item table doesn't carry the custom field
+	# (Quotation Item, Sales Order Item) and for programmatically created documents where the
+	# client-side fetch_from never fired.
+	product_tax_code = item.get("product_tax_category") or (
+		frappe.db.get_value("Item", item.get("item_code"), "product_tax_category", cache=True)
+		if item.get("item_code")
+		else None
+	)
+
 	tax_dict = dict(
 		id=item.get("idx"),
 		quantity=item.get("qty"),
 		unit_price=item.get("rate"),
-		product_tax_code=item.get("product_tax_category"),
+		product_tax_code=product_tax_code,
 	)
 
 	if docstatus == 1:
@@ -703,6 +713,24 @@ def get_iso_3166_2_state_code(address):
 			frappe.throw(_(error_message))
 		else:
 			return lookup_state.code.split("-")[1]
+
+
+def validate_address(doc, method):
+	"""Enforce mandatory address fields for US and Canadian addresses."""
+	if not doc.country:
+		return
+
+	country_code = (frappe.db.get_value("Country", doc.country, "code", cache=True) or "").upper()
+
+	if country_code in ("US", "CA"):
+		if not doc.state:
+			frappe.throw(_("State/Province is mandatory for {0} addresses.").format(doc.country))
+
+	if country_code == "US":
+		if not doc.get("taxjar_state_code"):
+			frappe.throw(_("State Code is mandatory for United States addresses."))
+		if not doc.pincode:
+			frappe.throw(_("Postal Code is mandatory for United States addresses."))
 
 
 def sanitize_error_response(response):

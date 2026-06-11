@@ -114,22 +114,59 @@ class TestTaxJarSettings(UnitTestCase):
 			"sandbox_token": "test-sandbox-token",
 		})
 
-	# validate() — sandbox mode
+	# validate() — no features enabled: always passes regardless of api_mode or credentials
 
-	def test_validate_sandbox_requires_sandbox_token_in_credentials(self):
+	def test_validate_no_features_blank_mode_passes(self):
+		"""Fresh install state: blank mode, no credentials, no features — must save cleanly."""
+		self.settings.api_mode = ""
+		self.settings.set("table_hvjw", [])
+		self.settings.validate()  # must not raise
+
+	def test_validate_no_features_live_mode_no_creds_passes(self):
+		"""Credentials are not required when no features are enabled."""
+		self.settings.api_mode = "Live"
+		self.settings.set("table_hvjw", [])
+		self.settings.validate()  # must not raise
+
+	def test_validate_no_features_sandbox_mode_no_creds_passes(self):
 		self.settings.api_mode = "Sandbox"
+		self.settings.set("table_hvjw", [])
+		self.settings.validate()  # must not raise
+
+	# validate() — features enabled, blank mode
+
+	def test_validate_blank_mode_with_calculate_tax_throws(self):
+		"""Enabling a feature without selecting an API Mode must throw."""
+		self.settings.api_mode = ""
+		self.settings.taxjar_calculate_tax = 1
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self.settings.validate()
+
+	def test_validate_blank_mode_with_create_transactions_throws(self):
+		self.settings.api_mode = ""
+		self.settings.taxjar_create_transactions = 1
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self.settings.validate()
+
+	# validate() — features enabled, sandbox mode
+
+	def test_validate_sandbox_requires_sandbox_token_when_features_enabled(self):
+		self.settings.api_mode = "Sandbox"
+		self.settings.taxjar_calculate_tax = 1
 		self.settings.set("table_hvjw", [])
 		with self.assertRaises(frappe.exceptions.ValidationError):
 			self.settings.validate()
 
-	def test_validate_sandbox_passes_with_sandbox_token_in_credentials(self):
+	def test_validate_sandbox_passes_with_sandbox_token_and_features_enabled(self):
 		self.settings.api_mode = "Sandbox"
+		self.settings.taxjar_calculate_tax = 1
 		self._add_sandbox_credential()
 		self.settings.validate()  # must not raise
 
-	def test_validate_sandbox_fails_when_only_live_token_present(self):
+	def test_validate_sandbox_fails_when_only_live_token_present_and_features_enabled(self):
 		"""A row with only live_token is not enough for Sandbox mode."""
 		self.settings.api_mode = "Sandbox"
+		self.settings.taxjar_calculate_tax = 1
 		self.settings.append("table_hvjw", {
 			"company": "_Test Company",
 			"live_token": "test-live-token",
@@ -137,16 +174,18 @@ class TestTaxJarSettings(UnitTestCase):
 		with self.assertRaises(frappe.exceptions.ValidationError):
 			self.settings.validate()
 
-	# validate() — live mode
+	# validate() — features enabled, live mode
 
-	def test_validate_live_requires_credential(self):
+	def test_validate_live_requires_credential_when_features_enabled(self):
 		self.settings.api_mode = "Live"
+		self.settings.taxjar_calculate_tax = 1
 		self.settings.set("table_hvjw", [])
 		with self.assertRaises(frappe.exceptions.ValidationError):
 			self.settings.validate()
 
-	def test_validate_live_passes_with_credential(self):
+	def test_validate_live_passes_with_credential_and_features_enabled(self):
 		self.settings.api_mode = "Live"
+		self.settings.taxjar_calculate_tax = 1
 		self.settings.append("table_hvjw", {
 			"company": "_Test Company",
 			"live_token": "test-live-token",
@@ -160,23 +199,24 @@ class TestTaxJarSettings(UnitTestCase):
 		self.settings.taxjar_create_transactions = 1
 		self.settings.validate()  # must not raise
 
-	# Phase 3: Create Transactions is independent of Tax Calculation
+	# validate() — feature independence
 
-	def test_create_transactions_can_be_enabled_without_calculate_tax(self):
-		"""After Phase 3, enabling Create Transactions alone must not throw."""
-		self.settings.api_mode = "Sandbox"
-		self._add_sandbox_credential()
+	def test_create_transactions_alone_enforces_credentials(self):
+		"""create_transactions alone (without calculate_tax) must still enforce credentials."""
+		self.settings.api_mode = "Live"
 		self.settings.taxjar_calculate_tax = 0
 		self.settings.taxjar_create_transactions = 1
-		self.settings.validate()  # must not raise
+		self.settings.set("table_hvjw", [])
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self.settings.validate()
 
-	def test_calculate_tax_alone_passes(self):
-		"""Enable Tax Calculation without Create Transactions must pass."""
+	def test_calculate_tax_alone_enforces_credentials(self):
 		self.settings.api_mode = "Sandbox"
-		self._add_sandbox_credential()
 		self.settings.taxjar_calculate_tax = 1
 		self.settings.taxjar_create_transactions = 0
-		self.settings.validate()  # must not raise
+		self.settings.set("table_hvjw", [])
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self.settings.validate()
 
 	# DocType schema
 
@@ -483,6 +523,70 @@ class TestSetSalesTax(UnitTestCase):
 		self.assertEqual(len(doc.taxes), 0)
 
 
+# ── Phase 2: get_line_item_dict — product_tax_code resolution ────────────────
+
+class TestGetLineItemDict(UnitTestCase):
+
+	def _make_item(self, item_code=None, product_tax_category=None):
+		item = MagicMock()
+		item.get = lambda key, default=None: {
+			"idx": 1,
+			"qty": 2,
+			"rate": 100.0,
+			"item_code": item_code,
+			"product_tax_category": product_tax_category,
+		}.get(key, default)
+		return item
+
+	def _call(self, item, item_master_category=None):
+		from taxjar_integration.taxjar_integration.taxjar_integration import get_line_item_dict
+		with patch(
+			"taxjar_integration.taxjar_integration.taxjar_integration.frappe.db.get_value",
+			return_value=item_master_category,
+		):
+			return get_line_item_dict(item, docstatus=0)
+
+	# Happy path: field is populated on the line item (Sales Invoice Item via fetch_from)
+
+	def test_uses_line_item_product_tax_category_when_set(self):
+		item = self._make_item(item_code="ITEM-001", product_tax_category="20010")
+		result = self._call(item)
+		self.assertEqual(result["product_tax_code"], "20010")
+
+	# Fallback: field is empty on line item (Quotation/SO Item, or fetch_from never fired)
+
+	def test_falls_back_to_item_master_when_line_item_field_empty(self):
+		item = self._make_item(item_code="ITEM-001", product_tax_category=None)
+		result = self._call(item, item_master_category="31000")
+		self.assertEqual(result["product_tax_code"], "31000")
+
+	def test_falls_back_to_item_master_when_line_item_field_blank_string(self):
+		item = self._make_item(item_code="ITEM-001", product_tax_category="")
+		result = self._call(item, item_master_category="20010")
+		self.assertEqual(result["product_tax_code"], "20010")
+
+	def test_line_item_field_takes_priority_over_item_master(self):
+		"""If line item already has the category, the Item master must not be queried."""
+		item = self._make_item(item_code="ITEM-001", product_tax_category="20010")
+		with patch(
+			"taxjar_integration.taxjar_integration.taxjar_integration.frappe.db.get_value",
+		) as mock_db:
+			from taxjar_integration.taxjar_integration.taxjar_integration import get_line_item_dict
+			get_line_item_dict(item, docstatus=0)
+		mock_db.assert_not_called()
+
+	def test_returns_none_when_no_item_code_and_no_line_item_field(self):
+		"""No item_code means no fallback lookup — product_tax_code should be None."""
+		item = self._make_item(item_code=None, product_tax_category=None)
+		result = self._call(item)
+		self.assertIsNone(result["product_tax_code"])
+
+	def test_returns_none_when_item_master_has_no_category(self):
+		item = self._make_item(item_code="ITEM-001", product_tax_category=None)
+		result = self._call(item, item_master_category=None)
+		self.assertIsNone(result["product_tax_code"])
+
+
 # ── Phase 2: create_transaction row detection ────────────────────────────────
 
 class TestCreateTransactionRowDetection(UnitTestCase):
@@ -656,6 +760,124 @@ class TestGetIso3166StateCode(UnitTestCase):
 			self._call(state="ZZ", taxjar_state_code=None)
 
 
+# ── Phase 3: validate_address — server-side hook ─────────────────────────────
+
+class _MockAddress:
+	"""Minimal stand-in for a Frappe Address document."""
+	def __init__(self, country=None, state=None, taxjar_state_code=None, pincode=None):
+		self.country = country
+		self.state = state
+		self.pincode = pincode
+		self._taxjar_state_code = taxjar_state_code
+
+	def get(self, key, default=None):
+		if key == "taxjar_state_code":
+			return self._taxjar_state_code
+		return getattr(self, key, default)
+
+
+class TestValidateAddress(UnitTestCase):
+
+	def _call(self, doc, country_code):
+		from taxjar_integration.taxjar_integration.taxjar_integration import validate_address
+		with patch(
+			"taxjar_integration.taxjar_integration.taxjar_integration.frappe.db.get_value",
+			return_value=country_code,
+		):
+			validate_address(doc, None)
+
+	# No country — early return, nothing should raise
+
+	def test_no_country_skips_validation(self):
+		from taxjar_integration.taxjar_integration.taxjar_integration import validate_address
+		doc = _MockAddress(country=None)
+		validate_address(doc, None)  # no mock needed — returns before DB call
+
+	def test_empty_country_skips_validation(self):
+		from taxjar_integration.taxjar_integration.taxjar_integration import validate_address
+		doc = _MockAddress(country="")
+		validate_address(doc, None)
+
+	# United States — all three fields mandatory
+
+	def test_us_missing_state_throws(self):
+		doc = _MockAddress(country="United States", state=None, taxjar_state_code="CA", pincode="90210")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_empty_state_throws(self):
+		doc = _MockAddress(country="United States", state="", taxjar_state_code="CA", pincode="90210")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_missing_taxjar_state_code_throws(self):
+		doc = _MockAddress(country="United States", state="California", taxjar_state_code=None, pincode="90210")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_empty_taxjar_state_code_throws(self):
+		doc = _MockAddress(country="United States", state="California", taxjar_state_code="", pincode="90210")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_missing_pincode_throws(self):
+		doc = _MockAddress(country="United States", state="California", taxjar_state_code="CA", pincode=None)
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_empty_pincode_throws(self):
+		doc = _MockAddress(country="United States", state="California", taxjar_state_code="CA", pincode="")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "US")
+
+	def test_us_all_fields_present_passes(self):
+		doc = _MockAddress(country="United States", state="California", taxjar_state_code="CA", pincode="90210")
+		self._call(doc, "US")  # must not raise
+
+	def test_us_country_code_case_insensitive(self):
+		"""DB may return lowercase 'us' — must still apply validation."""
+		doc = _MockAddress(country="United States", state=None, taxjar_state_code="CA", pincode="90210")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "us")
+
+	# Canada — only state is mandatory; taxjar_state_code and pincode are not
+
+	def test_canada_missing_state_throws(self):
+		doc = _MockAddress(country="Canada", state=None, taxjar_state_code=None, pincode="M5H 2N2")
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "CA")
+
+	def test_canada_state_present_passes(self):
+		doc = _MockAddress(country="Canada", state="Ontario", taxjar_state_code=None, pincode=None)
+		self._call(doc, "CA")  # must not raise
+
+	def test_canada_missing_taxjar_state_code_does_not_throw(self):
+		"""taxjar_state_code is US-only — missing value is fine for Canada."""
+		doc = _MockAddress(country="Canada", state="Ontario", taxjar_state_code=None, pincode="M5H 2N2")
+		self._call(doc, "CA")  # must not raise
+
+	def test_canada_missing_pincode_does_not_throw(self):
+		"""Pincode is mandatory for US only."""
+		doc = _MockAddress(country="Canada", state="Ontario", taxjar_state_code=None, pincode=None)
+		self._call(doc, "CA")  # must not raise
+
+	def test_canada_country_code_case_insensitive(self):
+		"""DB may return lowercase 'ca' — must still enforce state."""
+		doc = _MockAddress(country="Canada", state=None)
+		with self.assertRaises(frappe.exceptions.ValidationError):
+			self._call(doc, "ca")
+
+	# Other countries — no mandatory rules apply
+
+	def test_other_country_no_fields_required(self):
+		doc = _MockAddress(country="Germany", state=None, taxjar_state_code=None, pincode=None)
+		self._call(doc, "DE")  # must not raise
+
+	def test_uk_no_fields_required(self):
+		doc = _MockAddress(country="United Kingdom", state=None, taxjar_state_code=None, pincode=None)
+		self._call(doc, "GB")  # must not raise
+
+
 # ── Phase 3: Address desk client script ──────────────────────────────────────
 
 class TestAddressClientScript(UnitTestCase):
@@ -709,17 +931,36 @@ class TestAddressClientScript(UnitTestCase):
 	def test_address_js_makes_pincode_mandatory_for_us(self):
 		"""pincode must be set as required when country is United States."""
 		js = self._read_js()
-		self.assertIn("_set_us_mandatory_fields", js)
+		self.assertIn("_set_taxjar_mandatory_fields", js)
 		self.assertIn('"pincode"', js)
 		self.assertIn("reqd", js)
 
 	def test_address_js_mandatory_applied_on_refresh_and_country_change(self):
-		"""_set_us_mandatory_fields must be called from both refresh and country handlers."""
+		"""_set_taxjar_mandatory_fields must be called from both refresh and country handlers."""
 		js = self._read_js()
 		refresh_idx = js.index("refresh(frm)")
 		country_idx = js.index("country(frm)")
-		self.assertGreater(js.index("_set_us_mandatory_fields", refresh_idx), refresh_idx)
-		self.assertGreater(js.index("_set_us_mandatory_fields", country_idx), country_idx)
+		self.assertGreater(js.index("_set_taxjar_mandatory_fields", refresh_idx), refresh_idx)
+		self.assertGreater(js.index("_set_taxjar_mandatory_fields", country_idx), country_idx)
+
+	def test_address_js_makes_state_mandatory_for_us_and_ca(self):
+		"""state must become required for both United States and Canada."""
+		js = self._read_js()
+		self.assertIn('"state"', js)
+		self.assertIn("Canada", js)
+
+	def test_address_js_makes_taxjar_state_code_mandatory_for_us(self):
+		"""taxjar_state_code reqd must be toggled (US only, field is hidden for CA)."""
+		js = self._read_js()
+		self.assertIn('"taxjar_state_code"', js)
+		# reqd is toggled based on is_us, not needs_state
+		self.assertIn("is_us", js)
+
+	def test_hooks_registers_address_validate(self):
+		"""hooks.py must declare an Address validate doc event."""
+		from taxjar_integration import hooks
+		self.assertIn("Address", hooks.doc_events)
+		self.assertIn("validate", hooks.doc_events["Address"])
 
 
 # ── Nexus HTML renderer — JS content ─────────────────────────────────────────
